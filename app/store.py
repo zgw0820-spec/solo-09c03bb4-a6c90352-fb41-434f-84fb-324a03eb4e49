@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Iterable
@@ -42,6 +43,19 @@ OUTCOMES = {PROBE_CLEAR, PROBE_OCCUPIED, PROBE_NO_REPLY, PROBE_ERROR}
 PROBE_RESULTS = {PROBE_CLEAR, PROBE_OCCUPIED, PROBE_NO_REPLY, PROBE_ERROR}
 
 DEFAULT_POOL = [f"192.168.77.{n}" for n in range(10, 20)]
+
+#: A single waiting automatic-lease submission waits at most 5 seconds.
+MAX_WAIT_MS = 5_000
+DEFAULT_WAIT_MS = MAX_WAIT_MS
+WAIT_LOG_LIMIT = 50
+
+# Waiter ticket lifecycle.  A ticket is only ever in ``_waiters`` while
+# WAITING; terminal transitions happen under ``Store.lock`` so the deadline
+# race and the queue-drain race can never both grant a lease and time out.
+WAITER_WAITING = "waiting"
+WAITER_SERVED = "served"
+WAITER_TIMEOUT = "timeout"
+WAITER_CANCELLED = "cancelled"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS addresses (
@@ -99,6 +113,52 @@ class ConflictError(Exception):
         self.status_code = status_code
 
 
+class Waiter:
+    """One registered automatic-lease request blocked on pool capacity.
+
+    The HTTP endpoint runs as an ``async def`` handler and owns an
+    ``asyncio.Future``; the waiter never parks a worker thread.  The store
+    moves the ticket through its lifecycle under ``Store.lock`` and resolves
+    the future thread-safely only after the lease is committed (``served``)
+    or the deadline has won the race (``timeout`` / ``cancelled``).
+    """
+
+    __slots__ = (
+        "seq",
+        "device_name",
+        "device_mac",
+        "wait_ms",
+        "deadline",
+        "created_at",
+        "loop",
+        "future",
+        "status",
+        "lease",
+    )
+
+    def __init__(
+        self,
+        seq: int,
+        device_name: str,
+        device_mac: str | None,
+        wait_ms: int,
+        deadline: float,
+        created_at: str,
+        loop,
+        future,
+    ):
+        self.seq = seq
+        self.device_name = device_name
+        self.device_mac = device_mac
+        self.wait_ms = wait_ms
+        self.deadline = deadline  # time.monotonic() deadline
+        self.created_at = created_at
+        self.loop = loop
+        self.future = future
+        self.status = WAITER_WAITING
+        self.lease: dict | None = None
+
+
 class Store:
     def __init__(self, db_path: str, pool: Iterable[str] = DEFAULT_POOL):
         self.db_path = db_path
@@ -108,6 +168,11 @@ class Store:
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # FIFO wait queue: insertion order of this dict is registration order.
+        # It holds only tickets still WAITING; terminal tickets are removed.
+        self._waiters: dict[int, Waiter] = {}
+        self._waiter_seq = 0
+        self._wait_log: list[dict] = []
         with self.lock:
             self.conn.executescript(SCHEMA)
             self._seed_pool()
@@ -143,6 +208,231 @@ class Store:
         with self.lock:
             self.conn.close()
 
+    # ------------------------------------------------------------- leasing
+    def _smallest_available_locked(self) -> str | None:
+        row = self.conn.execute(
+            "SELECT ip FROM addresses WHERE state = ?", (STATE_AVAILABLE,)
+        ).fetchall()
+        if not row:
+            return None
+        return sorted((r["ip"] for r in row), key=ip_sort_key)[0]
+
+    def _insert_lease_locked(
+        self, target: str, name: str, device_mac: str | None, now: str | None = None
+    ) -> dict:
+        """Insert the lease row and mark the address leased. Caller holds lock."""
+        now = now or utcnow()
+        lease_id = uuid.uuid4().hex
+        self.conn.execute(
+            "INSERT INTO leases (id, ip, device_name, device_mac, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (lease_id, target, name, device_mac, LEASE_ACTIVE, now),
+        )
+        self.conn.execute(
+            "UPDATE addresses SET state = ?, lease_id = ?, device_name = ?, "
+            "device_mac = ?, leased_at = ?, quarantined_at = NULL, "
+            "quarantine_note = NULL, active_run_id = NULL, updated_at = ? "
+            "WHERE ip = ?",
+            (STATE_LEASED, lease_id, name, device_mac, now, now, target),
+        )
+        return {
+            "lease_id": lease_id,
+            "ip": target,
+            "device_name": name,
+            "device_mac": device_mac,
+            "leased_at": now,
+        }
+
+    def _allocate_explicit_locked(
+        self, ip: str, name: str, device_mac: str | None
+    ) -> dict:
+        row = self._address(ip)
+        if row["state"] != STATE_AVAILABLE:
+            raise ConflictError(
+                "address_unavailable",
+                f"{ip} 当前状态为 {row['state']}，不能发放",
+            )
+        lease = self._insert_lease_locked(ip, name, device_mac)
+        self.conn.commit()
+        return lease
+
+    def _allocate_auto_locked(self, name: str, device_mac: str | None) -> dict:
+        target = self._smallest_available_locked()
+        if target is None:
+            raise ConflictError("pool_exhausted", "池中没有可发放的地址")
+        return self._insert_lease_locked(target, name, device_mac)
+
+    def allocate_lease(
+        self, device_name: str, device_mac: str | None = None, ip: str | None = None
+    ) -> dict:
+        """Grant a lease.
+
+        Explicit ``ip`` allocation bypasses the wait queue (designated
+        addresses are served as usual).  Automatic allocation first drains the
+        FIFO wait queue: registered waiting requests claim returned addresses
+        before any newly arriving automatic request.
+        """
+        name = device_name.strip()
+        if not name:
+            raise ConflictError("invalid_device", "设备名不能为空", 400)
+        with self.lock:
+            if ip is not None:
+                return self._allocate_explicit_locked(ip, name, device_mac)
+
+            served = self._drain_waiters_locked()
+            try:
+                lease = self._allocate_auto_locked(name, device_mac)
+            except ConflictError:
+                # The waiter leases granted above must still be persisted even
+                # though this new request itself cannot be served.
+                self.conn.commit()
+                self._notify_served(served)
+                raise
+            self.conn.commit()
+            self._notify_served(served)
+            return lease
+
+    # ------------------------------------------------------------- wait queue
+    def _add_wait_event(
+        self,
+        waiter: Waiter,
+        outcome: str,
+        ip: str | None = None,
+        lease_id: str | None = None,
+    ) -> None:
+        self._wait_log.append(
+            {
+                "seq": waiter.seq,
+                "device_name": waiter.device_name,
+                "outcome": outcome,
+                "ip": ip,
+                "lease_id": lease_id,
+                "wait_ms": waiter.wait_ms,
+                "at": utcnow(),
+            }
+        )
+        if len(self._wait_log) > WAIT_LOG_LIMIT:
+            del self._wait_log[:-WAIT_LOG_LIMIT]
+
+    def _drain_waiters_locked(self) -> list[tuple[Waiter, dict]]:
+        """Assign available addresses to queued waiters, registration order.
+
+        Each waiter receives the smallest currently-available IPv4.  Lease
+        writes are performed but *not* committed here; the caller commits so
+        that an address returning from a recheck and the waiter leases become
+        visible (and the success response) only after the commit.
+        """
+        served: list[tuple[Waiter, dict]] = []
+        for seq in list(self._waiters.keys()):
+            waiter = self._waiters.get(seq)
+            if waiter is None or waiter.status != WAITER_WAITING:
+                continue
+            target = self._smallest_available_locked()
+            if target is None:
+                break
+            lease = self._insert_lease_locked(
+                target, waiter.device_name, waiter.device_mac
+            )
+            lease["allocated_via"] = "wait_queue"
+            waiter.status = WAITER_SERVED
+            waiter.lease = lease
+            self._waiters.pop(seq, None)
+            self._add_wait_event(
+                waiter, WAITER_SERVED, ip=target, lease_id=lease["lease_id"]
+            )
+            served.append((waiter, lease))
+        return served
+
+    @staticmethod
+    def _resolve_future(future, value) -> None:
+        if not future.done():
+            future.set_result(value)
+
+    def _notify_served(self, served: list[tuple[Waiter, dict]]) -> None:
+        # May be called from a probe thread or the event-loop thread; hand the
+        # result back to each request's loop thread thread-safely.
+        for waiter, lease in served:
+            waiter.loop.call_soon_threadsafe(self._resolve_future, waiter.future, lease)
+
+    def register_waiter(
+        self,
+        device_name: str,
+        device_mac: str | None,
+        wait_ms: int,
+        loop,
+        future,
+    ) -> Waiter:
+        """Register a waiting auto-lease request and drain once immediately."""
+        name = device_name.strip()
+        if not name:
+            raise ConflictError("invalid_device", "设备名不能为空", 400)
+        wait_ms = max(0, min(int(wait_ms), MAX_WAIT_MS))
+        with self.lock:
+            self._waiter_seq += 1
+            seq = self._waiter_seq
+            waiter = Waiter(
+                seq=seq,
+                device_name=name,
+                device_mac=device_mac,
+                wait_ms=wait_ms,
+                deadline=time.monotonic() + wait_ms / 1000.0,
+                created_at=utcnow(),
+                loop=loop,
+                future=future,
+            )
+            self._waiters[seq] = waiter
+            served = self._drain_waiters_locked()
+            self.conn.commit()
+            self._notify_served(served)
+            return waiter
+
+    def expire_waiter(self, seq: int) -> None:
+        """Deadline reached: remove the ticket and resolve its future with None.
+
+        Runs as an asyncio timer callback on the request's event-loop thread.
+        A ticket that was already served (lease committed) is a no-op, so the
+        timeout path can never remove or duplicate a granted lease.
+        """
+        with self.lock:
+            waiter = self._waiters.get(seq)
+            if waiter is None or waiter.status != WAITER_WAITING:
+                return
+            waiter.status = WAITER_TIMEOUT
+            self._waiters.pop(seq, None)
+            self._add_wait_event(waiter, WAITER_TIMEOUT)
+            future = waiter.future
+            loop = waiter.loop
+        loop.call_soon_threadsafe(self._resolve_future, future, None)
+
+    def cancel_waiter(self, seq: int) -> None:
+        """Remove a still-waiting ticket (e.g. the HTTP client disconnected)."""
+        with self.lock:
+            waiter = self._waiters.get(seq)
+            if waiter is None or waiter.status != WAITER_WAITING:
+                return
+            waiter.status = WAITER_CANCELLED
+            self._waiters.pop(seq, None)
+            self._add_wait_event(waiter, WAITER_CANCELLED)
+            future = waiter.future
+            loop = waiter.loop
+        loop.call_soon_threadsafe(self._resolve_future, future, None)
+
+    def wait_queue_snapshot(self) -> dict:
+        with self.lock:
+            now_mono = time.monotonic()
+            waiters = [
+                {
+                    "seq": w.seq,
+                    "device_name": w.device_name,
+                    "wait_ms": w.wait_ms,
+                    "created_at": w.created_at,
+                    "remaining_ms": max(0, int((w.deadline - now_mono) * 1000)),
+                }
+                for w in self._waiters.values()
+            ]
+            events = list(reversed(self._wait_log))
+        return {"waiters": waiters, "wait_events": events}
+
     # ------------------------------------------------------------- operations
     def recover_after_restart(self) -> int:
         """Unfinished rechecks must be redone; quarantine stays in force."""
@@ -163,52 +453,6 @@ class Store:
                 )
             self.conn.commit()
             return len(rows)
-
-    def allocate_lease(
-        self, device_name: str, device_mac: str | None = None, ip: str | None = None
-    ) -> dict:
-        name = device_name.strip()
-        if not name:
-            raise ConflictError("invalid_device", "设备名不能为空", 400)
-        with self.lock:
-            if ip is not None:
-                row = self._address(ip)
-                if row["state"] != STATE_AVAILABLE:
-                    raise ConflictError(
-                        "address_unavailable",
-                        f"{ip} 当前状态为 {row['state']}，不能发放",
-                    )
-                target = ip
-            else:
-                free = self.conn.execute(
-                    "SELECT ip FROM addresses WHERE state = ?", (STATE_AVAILABLE,)
-                ).fetchall()
-                if not free:
-                    raise ConflictError("pool_exhausted", "池中没有可发放的地址")
-                target = sorted((r["ip"] for r in free), key=ip_sort_key)[0]
-
-            lease_id = uuid.uuid4().hex
-            now = utcnow()
-            self.conn.execute(
-                "INSERT INTO leases (id, ip, device_name, device_mac, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (lease_id, target, name, device_mac, LEASE_ACTIVE, now),
-            )
-            self.conn.execute(
-                "UPDATE addresses SET state = ?, lease_id = ?, device_name = ?, "
-                "device_mac = ?, leased_at = ?, quarantined_at = NULL, "
-                "quarantine_note = NULL, active_run_id = NULL, updated_at = ? "
-                "WHERE ip = ?",
-                (STATE_LEASED, lease_id, name, device_mac, now, now, target),
-            )
-            self.conn.commit()
-            return {
-                "lease_id": lease_id,
-                "ip": target,
-                "device_name": name,
-                "device_mac": device_mac,
-                "leased_at": now,
-            }
 
     def report_conflict(self, ip: str, lease_id: str, note: str | None = None) -> dict:
         """Withdraw the *current* active lease and quarantine the address."""
@@ -378,6 +622,7 @@ class Store:
     def _finish_run(self, run: sqlite3.Row) -> None:
         now = utcnow()
         clean = run["probe1"] == PROBE_CLEAR and run["probe2"] == PROBE_CLEAR
+        served: list[tuple[Waiter, dict]] = []
         if clean:
             self.conn.execute(
                 "UPDATE rechecks SET status = ?, finished_at = ?, detail = '两次探测均正常结束且未见占用，地址已回池' WHERE id = ?",
@@ -388,6 +633,10 @@ class Store:
                 "active_run_id = NULL, updated_at = ? WHERE ip = ? AND active_run_id = ?",
                 (STATE_AVAILABLE, now, run["ip"], run["id"]),
             )
+            # The address is back in the pool: hand it to the longest-waiting
+            # queued requests now, in registration order, smallest IP first.
+            # These lease writes commit in the same transaction below.
+            served = self._drain_waiters_locked()
         else:
             reasons = []
             for label, value in (("第一次", run["probe1"]), ("第二次", run["probe2"])):
@@ -407,6 +656,8 @@ class Store:
                 (now, run["ip"], run["id"]),
             )
         self.conn.commit()
+        # Success is signalled only after the lease rows are committed.
+        self._notify_served(served)
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -439,9 +690,13 @@ class Store:
         counts = {state: 0 for state in (STATE_AVAILABLE, STATE_LEASED, STATE_QUARANTINED)}
         for item in items:
             counts[item["state"]] = counts.get(item["state"], 0) + 1
+        queue = self.wait_queue_snapshot()
         return {
             "addresses": items,
             "leases": [dict(r) for r in leases],
             "counts": counts,
             "pool_size": len(items),
+            "max_wait_ms": MAX_WAIT_MS,
+            "waiters": queue["waiters"],
+            "wait_events": queue["wait_events"],
         }

@@ -1,4 +1,8 @@
-.venv
-data
-tests
-.git
+.venv/
+data/
+tests/
+.git/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/

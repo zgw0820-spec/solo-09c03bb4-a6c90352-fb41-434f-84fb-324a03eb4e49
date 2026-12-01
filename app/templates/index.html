@@ -20,9 +20,11 @@
       <label>设备名 <input name="device_name" value="装机-01" required maxlength="80"></label>
       <label>MAC <input name="device_mac" placeholder="可选"></label>
       <label>指定地址 <input name="ip" placeholder="留空则自动分配"></label>
-      <button type="submit">领取</button>
+      <label class="check-label"><input type="checkbox" name="wait" id="lease-wait"> 池满时排队等待（最多 5 秒）</label>
+      <button type="submit" id="lease-submit">领取</button>
     </form>
-    <p class="hint">等待回包期间，池中其他可用地址照常发放。</p>
+    <p class="hint">自动分配取池中最小可用地址。勾选等待后，池满的提交按登记顺序排队；复查确认地址回池时，仍在等待的请求依次领取最小可用地址，<strong>新来的自动领租须让队列先领</strong>。等待请求不占用工作线程，查池、复查和指定地址领租照常响应；超时返回的请求不会留下租约。</p>
+    <div id="wait-queue" class="stack"></div>
   </section>
 
   <section class="panel">

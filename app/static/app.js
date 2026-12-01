@@ -29,7 +29,11 @@ async function api(path, options = {}) {
   try { body = text ? JSON.parse(text) : null; } catch { body = { message: text }; }
   if (!res.ok) {
     const msg = (body && (body.message || body.detail)) || `HTTP ${res.status}`;
-    throw new Error(Array.isArray(msg) ? msg.map((d) => d.msg).join("；") : msg);
+    const err = new Error(Array.isArray(msg) ? msg.map((d) => d.msg).join("；") : msg);
+    err.code = body && body.error;
+    err.status = res.status;
+    err.body = body;
+    throw err;
   }
   return body;
 }
@@ -79,20 +83,43 @@ function runLine(run) {
   return parts.join(" · ");
 }
 
+function setLeaseBusy(busy) {
+  const btn = $("#lease-submit");
+  if (!btn) return;
+  btn.disabled = busy;
+  btn.textContent = busy ? "排队等待回池…（最多 5 秒）" : "领取";
+}
+
 async function lease(ev) {
   ev.preventDefault();
   const form = ev.currentTarget;
+  const wantWait = Boolean(form.wait && form.wait.checked);
   const data = {
     device_name: form.device_name.value.trim(),
     device_mac: form.device_mac.value.trim() || null,
     ip: form.ip.value.trim() || null,
+    wait: wantWait,
   };
+  if (wantWait && !data.ip) data.wait_ms = 5000;
+  setLeaseBusy(true);
   try {
     const lease = await api("/api/leases", { method: "POST", body: JSON.stringify(data) });
-    toast(`${lease.ip} 已发给 ${lease.device_name}`, "ok");
+    const viaQueue = lease.allocated_via === "wait_queue";
+    toast(
+      `${lease.ip} 已发给 ${lease.device_name}${viaQueue ? "（排队领到回池地址）" : ""}`,
+      "ok",
+    );
     form.ip.value = "";
+  } catch (err) {
+    if (err.code === "wait_timeout") {
+      toast(`等待超时：${err.message}`, "timeout");
+    } else {
+      toast(err.message, "error");
+    }
+  } finally {
+    setLeaseBusy(false);
     await refresh();
-  } catch (err) { toast(err.message, "error"); }
+  }
 }
 
 async function reportConflict(ip, leaseId) {
@@ -243,12 +270,59 @@ function renderHistory(state) {
   }
 }
 
+function renderWaitQueue(state) {
+  const wrap = $("#wait-queue");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  const waiters = state.waiters || [];
+  const events = state.wait_events || [];
+  if (!waiters.length && !events.length) return;
+
+  if (waiters.length) {
+    const block = el("div", "wait-block");
+    block.appendChild(el("div", "wait-title",
+      `排队等待中 ${waiters.length} 笔 · 按登记顺序领取池中最小可用 IPv4`));
+    for (const w of waiters) {
+      const row = el("div", "wait-row waiting");
+      row.appendChild(el("span", "wait-seq", `#${w.seq}`));
+      row.appendChild(el("span", "wait-name", w.device_name));
+      row.appendChild(el("span", "wait-remain",
+        `剩余 ${(Math.max(0, w.remaining_ms) / 1000).toFixed(1)}s`));
+      block.appendChild(row);
+    }
+    wrap.appendChild(block);
+  }
+
+  if (events.length) {
+    const block = el("div", "wait-block");
+    block.appendChild(el("div", "wait-title", "最近等待结果（新租约入库 / 超时不留租约）"));
+    for (const e of events.slice(0, 8)) {
+      const row = el("div", "wait-row " + e.outcome);
+      let tail;
+      if (e.outcome === "served") {
+        tail = `→ ${e.ip} 新租约已入库`;
+      } else if (e.outcome === "timeout") {
+        tail = "→ 等待超时，未留下租约";
+      } else {
+        tail = "→ 已取消";
+      }
+      const time = e.at ? e.at.replace("T", " ").slice(11, 19) : "";
+      row.textContent = `#${e.seq} ${e.device_name} ${tail}${time ? " · " + time : ""}`;
+      block.appendChild(row);
+    }
+    wrap.appendChild(block);
+  }
+}
+
 function renderCounts(state) {
   const wrap = $("#counts");
   wrap.innerHTML = "";
   wrap.appendChild(el("span", null, `池容量 ${state.pool_size}`));
   for (const [key, label] of Object.entries(STATUS_LABELS)) {
     wrap.appendChild(el("span", null, `${label} ${state.counts[key] || 0}`));
+  }
+  if (state.max_wait_ms) {
+    wrap.appendChild(el("span", null, `等待上限 ${state.max_wait_ms / 1000}s`));
   }
 }
 
@@ -260,6 +334,7 @@ async function refresh() {
     renderQuarantine(state);
     renderPool(state);
     renderHistory(state);
+    renderWaitQueue(state);
   } catch (err) { toast("刷新失败：" + err.message, "error"); }
 }
 
